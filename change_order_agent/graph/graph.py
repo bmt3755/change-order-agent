@@ -53,6 +53,54 @@ def _gate_after_scope(state: ChangeOrderState) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Halt node — the gate said stop. Record why, and write the audit row.
+#
+# Before this node existed, a halted CO went straight to END: the audit logger
+# only runs after routing, so the very orders a human most needs to review
+# (low confidence, failed upstream, unverified citation) left no audit record.
+# ---------------------------------------------------------------------------
+
+def _halt_and_audit(state: ChangeOrderState) -> dict:
+    pi = state.pipeline
+    sa = state.scope_analysis
+
+    update: dict = {"current_node": "halt", "awaiting_approval": False}
+    if pi.status == PipelineStatus.RUNNING:
+        # Halted by the gate itself (no upstream status set) — say why.
+        if sa.scope_ruling is None:
+            reason = "no scope ruling"
+        else:
+            reason = f"low scope confidence ({sa.confidence_score:.0%})"
+        update["status"] = PipelineStatus.HALTED
+        update["error_message"] = (
+            f"CO {state.input.co_id}: halted at confidence gate — {reason}; escalated to the reviewer"
+        )
+    # FAILED / AWAITING_REVIEW / HALTED already carry their own reason — keep it.
+
+    halted_pipeline = pi.model_copy(update=update)
+    logger.warning("CO %s: halted — %s", state.input.co_id, halted_pipeline.error_message)
+
+    # Audit the halted state so the record shows the final status and reason.
+    audit_update = run_audit_logger(state.model_copy(update={"pipeline": halted_pipeline}))
+    return {"pipeline": halted_pipeline, **audit_update}
+
+
+# ---------------------------------------------------------------------------
+# Await-review node — marks the CO as waiting for the reviewer.
+#
+# Runs after the parallel window (so it is the only writer of `pipeline` in its
+# step) and just before the interrupt. Without it, a paused CO still showed
+# status RUNNING / awaiting_approval False to anyone reading its state.
+# ---------------------------------------------------------------------------
+
+def _await_review(state: ChangeOrderState) -> dict:
+    update: dict = {"current_node": "await_review", "awaiting_approval": True}
+    if state.pipeline.status == PipelineStatus.RUNNING:
+        update["status"] = PipelineStatus.AWAITING_REVIEW
+    return {"pipeline": state.pipeline.model_copy(update=update)}
+
+
+# ---------------------------------------------------------------------------
 # Completion node — runs after the reviewer approves (post-interrupt resume)
 # ---------------------------------------------------------------------------
 
@@ -109,6 +157,8 @@ def build_graph() -> StateGraph:
     builder.add_node("routing_agent",          run_routing_agent)
     builder.add_node("output_assembly_agent",  run_output_assembly_agent)
     builder.add_node("audit_logger",           run_audit_logger)
+    builder.add_node("halt",                   _halt_and_audit)
+    builder.add_node("await_review",           _await_review)
     builder.add_node("complete",               _complete_pipeline)
 
     # --- Edges ---
@@ -126,20 +176,24 @@ def build_graph() -> StateGraph:
     builder.add_edge("cost_estimation_agent", "scope_analysis_agent")
 
     # Conditional gate — LOW confidence or upstream failure → halt (Step 7 gatekeeper)
+    # A halted CO is audited before the graph ends.
     builder.add_conditional_edges(
         "scope_analysis_agent",
         _gate_after_scope,
-        {"continue": "routing_agent", "halt": END},
+        {"continue": "routing_agent", "halt": "halt"},
     )
+    builder.add_edge("halt", END)
 
     # Tasks 6, 7, 8 — parallel fan-out after routing (Step 4, Window 2)
     builder.add_edge("routing_agent", "output_assembly_agent")
     builder.add_edge("routing_agent", "audit_logger")
 
-    # Completion node waits for both Tasks 7 and 8 (fan-in)
-    builder.add_edge("output_assembly_agent", "complete")
-    builder.add_edge("audit_logger",          "complete")
+    # Fan-in: mark the CO as awaiting review once both Tasks 7 and 8 finish
+    builder.add_edge("output_assembly_agent", "await_review")
+    builder.add_edge("audit_logger",          "await_review")
 
+    # The human-in-the-loop interrupt fires between await_review and complete
+    builder.add_edge("await_review", "complete")
     builder.add_edge("complete", END)
 
     return builder

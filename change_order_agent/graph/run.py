@@ -92,9 +92,13 @@ def reject_and_halt(co_id: str, reason: str) -> ChangeOrderState:
         "error_message": f"Rejected by reviewer: {reason}",
     })
 
+    # as_node="complete" records the rejection as the run's final step, so the
+    # thread ends here — a later approve_and_complete() cannot resume it and
+    # silently flip a rejected CO to COMPLETE.
     app.update_state(
         config=_config(co_id),
         values={"pipeline": updated_pipeline},
+        as_node="complete",
     )
 
     logger.info("CO %s: pipeline halted by the reviewer — reason: %s", co_id, reason)
