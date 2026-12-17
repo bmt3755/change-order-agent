@@ -34,14 +34,15 @@ flowchart TD
     COST --> SCOPE
 
     SCOPE --> GATE{Confidence gate}
-    GATE -->|LOW / no ruling / upstream failure| HALT([Halt — escalate to reviewer])
+    GATE -->|LOW / no ruling / bad citation / upstream failure| HALT([Halt — audit + escalate to reviewer])
     GATE -->|HIGH or MEDIUM| ROUTE[Routing Agent<br/>approver + package]
 
     ROUTE --> ASM[Output Assembly Agent<br/>report + risk + draft]
     ROUTE --> AUD[Audit Logger<br/>full state to SQLite]
 
-    ASM --> HITL{{Human review — reviewer approves}}
-    AUD --> HITL
+    ASM --> WAIT[Await review<br/>status = AWAITING_REVIEW]
+    AUD --> WAIT
+    WAIT --> HITL{{Human review — reviewer approves}}
     HITL --> DONE([Complete])
 ```
 
@@ -53,7 +54,7 @@ flowchart TD
 | **Extraction Agent** | LLM | Parses the redacted change order into structured facts (work type, subcontractor, dollar amount, description). Primary prompt → reduced fallback prompt → flag for human. |
 | **Retrieval Agent** | RAG | Embeds the extracted facts and retrieves relevant contract sections from ChromaDB, filtered to the order's org / project / contract version. |
 | **Cost Estimation Agent** | RAG + LLM | Retrieves comparable historical change orders, then estimates a fair cost range. |
-| **Scope Analysis Agent** | LLM | Rules `IN_SCOPE` / `OUT_OF_SCOPE` / `AMBIGUOUS` with a confidence score and a **required contract-clause citation**. Applies a narrow-exclusion rule so an exclusion is never expanded beyond its literal text. |
+| **Scope Analysis Agent** | LLM | Rules `IN_SCOPE` / `OUT_OF_SCOPE` / `AMBIGUOUS` with a confidence score and a **required contract-clause citation**. Applies a narrow-exclusion rule so an exclusion is never expanded beyond its literal text. The citation is **checked against the retrieved contract text**; an empty or unfound citation sends the order to a human. |
 | **Routing Agent** | Deterministic | Picks the approver from dollar thresholds (out-of-scope always routes to the owner) and maps work type to a department. No LLM. |
 | **Output Assembly Agent** | Deterministic + LLM | Computes a risk score and approval stage (deterministic), then drafts an escalation email (LLM, with a template fallback). The draft is held for review — never auto-sent. |
 | **Audit Logger** | Deterministic | Appends the full state snapshot to SQLite as a new immutable row per run (**append-only** — never overwrites, so history is preserved). No LLM. |
@@ -74,18 +75,19 @@ flowchart TD
     EX --> RET[Retrieval Agent<br/>Chroma: contract_corpus, top_k=6<br/>filter: org + project + contract_version]
     EX --> COST[Cost Estimation Agent<br/>Chroma: historical_cos, top_k=4<br/>+ LLM cost range]
 
-    RET --> SCOPE[Scope Analysis Agent<br/>IN / OUT / AMBIGUOUS<br/>confidence + required clause citation<br/>2 attempts → flag for review]
+    RET --> SCOPE[Scope Analysis Agent<br/>IN / OUT / AMBIGUOUS<br/>confidence + required clause citation<br/>citation checked against retrieved text<br/>2 attempts → flag for review]
     COST --> SCOPE
 
     SCOPE --> GATE{Tiered confidence gate}
-    GATE -->|LOW score · no ruling · upstream AWAITING/FAILED/HALTED| HALT([END — halted for review])
+    GATE -->|LOW score · no ruling · upstream AWAITING/FAILED/HALTED| HALT[Halt · status = HALTED<br/>audit row written] --> HEND([END — halted for review])
     GATE -->|HIGH or MEDIUM| ROUTE[Routing Agent · deterministic<br/>$ thresholds; OUT_OF_SCOPE → OWNER<br/>missing inputs → flag for review]
 
     ROUTE --> ASM[Output Assembly Agent<br/>risk score + approval stage deterministic<br/>LLM escalation draft → template fallback]
     ROUTE --> AUD[Audit Logger · deterministic<br/>SQLite append-only · full state JSON<br/>raw_document excluded]
 
-    ASM --> HITL{{interrupt_before · human reviews report + draft}}
-    AUD --> HITL
+    ASM --> WAIT[Await review · status = AWAITING_REVIEW]
+    AUD --> WAIT
+    WAIT --> HITL{{interrupt_before · human reviews report + draft}}
     HITL --> DONE[Complete · status = COMPLETE]
     DONE --> ENDN([END])
 ```
@@ -143,7 +145,11 @@ change_order_agent/
 tests/
 ├── test_smoke.py                # 19 tests — no network: schema, gate, routing, risk, graph compile, llm client
 ├── test_redaction.py            # 10 tests — offline (loads Presidio): scrub, backstop, flag, fail-closed
-├── test_audit.py                # 3 tests — offline (temp SQLite): append-only, unique row id, no raw doc
+├── test_audit.py                # 4 tests — offline (temp SQLite): append-only, unique row id, no raw doc, old-schema migration
+├── test_parallel_safety.py      # 2 tests — offline: parallel nodes write only their own section
+├── test_citation_check.py       # 8 tests — offline: real vs invented vs empty citations, gate halts on bad citation
+├── test_graph_flow.py           # 3 tests — offline, real graph wiring: awaiting review → approve, reject, halted CO audited
+├── test_retrieval_timeout.py    # 3 tests — offline: search embeddings use the bounded client
 ├── test_e2e.py                  # 2 tests — full pipeline (requires a live OPENAI_API_KEY)
 └── data/                        # Sample contract + historical COs (illustrative)
 ```
@@ -170,7 +176,7 @@ python -m change_order_agent.utils.seed_historical_store \
 
 ```bash
 # Offline tests — no API calls, no tokens spent (redaction tests load the Presidio model)
-python -m pytest tests/test_smoke.py tests/test_redaction.py -q
+python -m pytest tests --ignore=tests/test_e2e.py -q
 
 # End-to-end — runs a real change order through the pipeline (needs a live OPENAI_API_KEY)
 python -m pytest tests/test_e2e.py -v -s
