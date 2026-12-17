@@ -82,7 +82,47 @@ INSERT INTO audit_log (
 """
 
 
+_INDEX_NAMES = ["idx_co_id", "idx_project", "idx_scope_ruling", "idx_risk_score", "idx_approval_stage"]
+_V1_BACKUP_TABLE = "audit_log_v1"
+
+
+def _migrate_v1_if_needed(conn: sqlite3.Connection) -> None:
+    """
+    Upgrade a schema-1.x audit_log (co_id PRIMARY KEY, one row per CO) to the
+    append-only 2.0 table. Without this, an existing database keeps the old
+    PRIMARY KEY and every re-run of a CO fails its audit write.
+
+    Nothing is deleted: the old table is renamed to audit_log_v1 and kept as a
+    backup, and its rows are copied into the new table. Runs in one transaction,
+    so a crash mid-migration leaves the database unchanged.
+    """
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(audit_log)")]
+    if not columns or "id" in columns:
+        return  # fresh database, or already on the append-only schema
+
+    logger.warning("audit_log is on the old one-row-per-CO schema — migrating to append-only")
+    conn.execute("BEGIN")
+    try:
+        conn.execute(f"ALTER TABLE audit_log RENAME TO {_V1_BACKUP_TABLE}")
+        # Old indexes keep their names after the rename; drop them (data stays)
+        # so the new table can create its own indexes under the same names.
+        for name in _INDEX_NAMES:
+            conn.execute(f"DROP INDEX IF EXISTS {name}")
+        conn.execute(_CREATE_TABLE)
+        new_columns = {row[1] for row in conn.execute("PRAGMA table_info(audit_log)")}
+        shared = ", ".join(c for c in columns if c in new_columns)
+        conn.execute(
+            f"INSERT INTO audit_log ({shared}) "
+            f"SELECT {shared} FROM {_V1_BACKUP_TABLE} ORDER BY logged_at"
+        )
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        raise
+
+
 def _init_db(conn: sqlite3.Connection) -> None:
+    _migrate_v1_if_needed(conn)
     conn.execute(_CREATE_TABLE)
     for idx in _CREATE_INDEXES:
         conn.execute(idx)

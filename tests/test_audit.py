@@ -83,3 +83,68 @@ def test_audit_raw_document_excluded_from_snapshot(tmp_path, monkeypatch):
     finally:
         conn.close()
     assert "raw_document" not in snapshot
+
+
+# The exact table the project shipped before the append-only change.
+_V1_DDL = """
+CREATE TABLE audit_log (
+    co_id                 TEXT PRIMARY KEY,
+    project_id            TEXT NOT NULL,
+    org_id                TEXT NOT NULL,
+    contract_version      TEXT NOT NULL,
+    submission_timestamp  TEXT,
+    logged_at             TEXT NOT NULL,
+    schema_version        TEXT NOT NULL,
+    scope_ruling          TEXT,
+    confidence_score      REAL,
+    confidence_tier       TEXT,
+    contract_clause_cited TEXT,
+    cost_low              REAL,
+    cost_high             REAL,
+    approver_level        TEXT,
+    department            TEXT,
+    routing_executed      INTEGER,
+    risk_score            TEXT,
+    approval_stage        TEXT,
+    pipeline_status       TEXT,
+    error_message         TEXT,
+    full_state_json       TEXT NOT NULL
+)
+"""
+
+
+def test_old_schema_database_is_migrated_not_broken(tmp_path, monkeypatch):
+    """An existing one-row-per-CO database must upgrade, keep its history,
+    and accept repeat writes for a CO it already holds."""
+    import change_order_agent.utils.audit_logger as audit
+    db = str(tmp_path / "audit.db")
+    monkeypatch.setattr(audit, "AUDIT_DB_PATH", db)
+
+    state = _make_state()
+    conn = sqlite3.connect(db)
+    conn.execute(_V1_DDL)
+    conn.execute("CREATE INDEX idx_co_id ON audit_log(co_id, logged_at)")
+    conn.execute(
+        "INSERT INTO audit_log (co_id, project_id, org_id, contract_version, "
+        "logged_at, schema_version, full_state_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (state.input.co_id, "PROJ-001", "ORG-001", "v1.0", "2026-06-01T00:00:00", "1.0", "{}"),
+    )
+    conn.commit()
+    conn.close()
+
+    first = audit.run_audit_logger(state)["audit"]
+    second = audit.run_audit_logger(state)["audit"]
+
+    assert first.audit_logged and second.audit_logged
+    assert _count_rows(db, state.input.co_id) == 3  # 1 migrated + 2 new
+
+    conn = sqlite3.connect(db)
+    try:
+        backup_rows = conn.execute("SELECT COUNT(*) FROM audit_log_v1").fetchone()[0]
+        new_columns = [r[1] for r in conn.execute("PRAGMA table_info(audit_log)")]
+        new_indexes = {r[1] for r in conn.execute("PRAGMA index_list(audit_log)")}
+    finally:
+        conn.close()
+    assert backup_rows == 1              # old table kept as a backup, not deleted
+    assert "id" in new_columns           # append-only schema in place
+    assert "idx_co_id" in new_indexes    # indexes rebuilt on the new table
