@@ -6,6 +6,9 @@ from typing import Any
 
 import chromadb
 from chromadb.utils import embedding_functions
+from openai import OpenAI
+
+from .llm import get_client
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,27 @@ def get_collection(collection_name: str) -> chromadb.Collection:
     )
 
 
+_embedding_client: OpenAI | None = None
+
+
+def get_embedding_client() -> OpenAI:
+    """
+    The client used to embed search queries at run time. It is the same
+    bounded client every agent uses (utils/llm.py), so a stuck embedding call
+    fails within the timeout instead of hanging the change order.
+    """
+    global _embedding_client
+    if _embedding_client is None:
+        _embedding_client = get_client()
+    return _embedding_client
+
+
+def embed_query(text: str) -> list[float]:
+    """Embed one query with the same model the collection was seeded with."""
+    response = get_embedding_client().embeddings.create(model=EMBEDDING_MODEL, input=[text])
+    return response.data[0].embedding
+
+
 def retrieve(
     query: str,
     collection_name: str,
@@ -42,8 +66,10 @@ def retrieve(
     """
     try:
         collection = get_collection(collection_name)
+        # Embed through our bounded client rather than letting Chroma make the
+        # call, so run-time searches get the same timeout as every LLM call.
         results = collection.query(
-            query_texts=[query],
+            query_embeddings=[embed_query(query)],
             n_results=top_k,
             where=where,
         )
