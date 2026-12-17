@@ -233,6 +233,7 @@ def _assemble_report(
         f"Ruling:            {sa.scope_ruling.value if sa.scope_ruling else 'pending'}",
         f"Confidence:        {f'{sa.confidence_score:.0%} ({sa.confidence_tier.value})' if sa.confidence_score is not None and sa.confidence_tier else 'unknown'}",
         f"Clause cited:      {sa.contract_clause_cited or 'none'}",
+        f"Citation check:    {'found in contract text' if sa.citation_verified else 'NOT FOUND in retrieved contract text - verify before approving' if sa.citation_verified is False else 'not run'}",
         f"Reasoning:         {sa.reasoning or 'none'}",
         "",
         "COST",

@@ -105,6 +105,7 @@ class ScopeAnalysisOutput(BaseModel):
     confidence_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     confidence_tier: Optional[ConfidenceTier] = None
     contract_clause_cited: Optional[str] = None  # exact clause text — required for legal audit trail
+    citation_verified: Optional[bool] = None     # True only if the cited text was found in the retrieved contract sections
     reasoning: Optional[str] = None
     analyzed_at: Optional[datetime] = None
 

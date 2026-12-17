@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -124,16 +125,81 @@ def run_scope_analysis_agent(state: ChangeOrderState) -> dict:
         co_id, result.scope_ruling.value, result.confidence_score, tier,
     )
 
+    # Citation check — the cited text must actually appear in the contract
+    # sections the model was shown. An empty or invented citation sends the
+    # CO to a human: the confidence gate halts on AWAITING_REVIEW.
+    grounding = citation_grounding_score(
+        result.contract_clause_cited, state.retrieval.contract_sections
+    )
+    citation_verified = grounding >= CITATION_MATCH_THRESHOLD
+
+    pipeline_update: dict = {"current_node": "scope_analysis_agent"}
+    if not citation_verified:
+        logger.warning(
+            "CO %s: cited clause not found in retrieved contract text (match %.2f) — flagging for review",
+            co_id, grounding,
+        )
+        if state.pipeline.status == PipelineStatus.RUNNING:
+            pipeline_update["status"] = PipelineStatus.AWAITING_REVIEW
+            pipeline_update["error_message"] = (
+                f"CO {co_id}: cited clause could not be found in the retrieved contract text "
+                f"(match {grounding:.0%}) — a reviewer must check the citation"
+            )
+
     return {
         "scope_analysis": ScopeAnalysisOutput(
             scope_ruling=result.scope_ruling,
             confidence_score=result.confidence_score,
             contract_clause_cited=result.contract_clause_cited,
+            citation_verified=citation_verified,
             reasoning=result.reasoning,
             analyzed_at=datetime.now(timezone.utc),
         ),
-        "pipeline": state.pipeline.model_copy(update={"current_node": "scope_analysis_agent"}),
+        "pipeline": state.pipeline.model_copy(update=pipeline_update),
     }
+
+
+# ---------------------------------------------------------------------------
+# Citation grounding — is the cited text really in the contract we retrieved?
+#
+# An exact string match is too strict: in a live run the model quoted clause
+# 3.2 as "All electrical work..." where the contract says "Any electrical
+# work...". So we compare overlapping 5-word runs ("shingles"): a faithful
+# quote with a word or two changed still matches ~98%, while an invented clause
+# shares almost none (measured 0–13% on the sample contract).
+# ---------------------------------------------------------------------------
+
+CITATION_MATCH_THRESHOLD = 0.6
+_SHINGLE_SIZE = 5
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def citation_grounding_score(cited: Optional[str], sections: list[str]) -> float:
+    """Share of the citation's 5-word runs that appear in the retrieved sections (0.0–1.0)."""
+    cited_words = _words(cited or "")
+    if not cited_words:
+        return 0.0  # an empty citation is never grounded
+    source_words = _words(" ".join(sections))
+
+    if len(cited_words) < _SHINGLE_SIZE:
+        # Too short for 5-word runs — require the exact word sequence.
+        n = len(cited_words)
+        found = any(source_words[i:i + n] == cited_words for i in range(len(source_words) - n + 1))
+        return 1.0 if found else 0.0
+
+    source_shingles = {
+        tuple(source_words[i:i + _SHINGLE_SIZE])
+        for i in range(len(source_words) - _SHINGLE_SIZE + 1)
+    }
+    cited_shingles = [
+        tuple(cited_words[i:i + _SHINGLE_SIZE])
+        for i in range(len(cited_words) - _SHINGLE_SIZE + 1)
+    ]
+    hits = sum(1 for shingle in cited_shingles if shingle in source_shingles)
+    return hits / len(cited_shingles)
 
 
 # ---------------------------------------------------------------------------
